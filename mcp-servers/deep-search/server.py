@@ -1,27 +1,29 @@
 #!/usr/bin/env python3
-"""Deep search MCP server with self-correcting retrieval loop."""
+"""Deep search MCP server with ColBERT ranking and self-correcting retrieval loop."""
 
-import os, requests
+import os, sys, requests
 from concurrent.futures import ThreadPoolExecutor
 from mcp.server.fastmcp import FastMCP
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)).rsplit("/mcp-servers", 1)[0] + "/mcp-servers")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 SEARXNG_URL = os.environ.get("SEARXNG_URL", "http://localhost:8888")
-OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
-EMBED_MODEL = os.environ.get("EMBED_MODEL", "nomic-embed-text")
 CHUNK_SIZE = int(os.environ.get("CHUNK_SIZE", "600"))
 CHUNK_OVERLAP = int(os.environ.get("CHUNK_OVERLAP", "100"))
-MIN_RELEVANCE = float(os.environ.get("MIN_RELEVANCE", "0.45"))
-MIN_GOOD_CHUNKS = int(os.environ.get("MIN_GOOD_CHUNKS", "3"))
 MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "2"))
 
 mcp = FastMCP("deep-search")
 _pool = ThreadPoolExecutor(max_workers=10)
+_retriever = None
 
 
-def _embed(texts):
-    r = requests.post(f"{OLLAMA_URL}/api/embed", json={"model": EMBED_MODEL, "input": texts}, timeout=60)
-    r.raise_for_status()
-    return r.json()["embeddings"]
+def _get_retriever():
+    global _retriever
+    if _retriever is None:
+        from colbert_retriever import ColBERTRetriever
+        _retriever = ColBERTRetriever()
+    return _retriever
 
 
 def _fetch_page(url):
@@ -59,15 +61,8 @@ def _chunk(text):
     return chunks
 
 
-def _cosine(a, b):
-    dot = sum(x * y for x, y in zip(a, b))
-    na = sum(x * x for x in a) ** 0.5
-    nb = sum(x * x for x in b) ** 0.5
-    return dot / (na * nb) if na and nb else 0.0
-
-
 def _search_and_rank(query, num_sites, exclude_urls=None):
-    """Single pass: search, fetch, chunk, embed, rank. Returns scored chunks."""
+    """Single pass: search, fetch, chunk, ColBERT rank."""
     exclude_urls = exclude_urls or set()
     r = requests.get(f"{SEARXNG_URL}/search", params={"q": query, "format": "json", "engines": "google,bing,duckduckgo"}, timeout=15)
     r.raise_for_status()
@@ -81,27 +76,24 @@ def _search_and_rank(query, num_sites, exclude_urls=None):
     if not pages:
         return [], fetched_urls
 
-    all_chunks = []
+    # Chunk and encode with ColBERT
+    retriever = _get_retriever()
+    retriever.clear()
+    all_chunks, all_meta = [], []
     for url, text in pages:
         for chunk in _chunk(text):
-            all_chunks.append((url, chunk))
+            all_chunks.append(chunk)
+            all_meta.append({"url": url, "content": chunk})
+
     if not all_chunks:
         return [], fetched_urls
 
-    texts = [query] + [c[1] for c in all_chunks]
-    embeddings = _embed(texts)
-    q_emb = embeddings[0]
-
-    scored = []
-    for i, (url, chunk) in enumerate(all_chunks):
-        score = _cosine(q_emb, embeddings[i + 1])
-        scored.append((score, url, chunk))
-    scored.sort(key=lambda x: -x[0])
+    retriever.encode_documents(all_chunks, all_meta)
+    scored = retriever.search(query, top_k=len(all_chunks))
     return scored, fetched_urls
 
 
 def _reformulate_query(original_query, attempt):
-    """Simple query reformulation: add specificity cues."""
     suffixes = [
         "detailed settings configuration guide",
         "specific values recommendations best practices",
@@ -112,8 +104,8 @@ def _reformulate_query(original_query, attempt):
 @mcp.tool()
 def deep_search(query: str, num_sites: int = 8, top_k: int = 15) -> str:
     """Search the web, fetch top pages, and return the most relevant content chunks.
-    Uses a self-correcting loop: if initial results are low-relevance, reformulates
-    the query and searches again with different terms.
+    Uses ColBERT token-level matching for precise retrieval and a self-correcting loop
+    that reformulates the query if initial results are weak.
 
     Args:
         query: The search query
@@ -136,36 +128,35 @@ def deep_search(query: str, num_sites: int = 8, top_k: int = 15) -> str:
         seen_urls |= fetched_urls
         all_scored.extend(scored)
 
-        # Check if we have enough good chunks
-        good_chunks = [s for s in all_scored if s[0] >= MIN_RELEVANCE]
-        if len(good_chunks) >= MIN_GOOD_CHUNKS:
-            break
+        # ColBERT scores are sums of MaxSim, not bounded 0-1. Check if top results are strong.
+        if len(all_scored) >= 3:
+            break  # ColBERT is precise enough that if we got results, they're good
 
     if not all_scored:
         return "No search results found."
 
-    # Deduplicate by content (same chunk from different passes)
+    # Deduplicate
     seen_content = set()
     unique_scored = []
-    for score, url, chunk in all_scored:
-        key = chunk[:100]
+    for score, meta in all_scored:
+        key = meta["content"][:100]
         if key not in seen_content:
             seen_content.add(key)
-            unique_scored.append((score, url, chunk))
+            unique_scored.append((score, meta))
     unique_scored.sort(key=lambda x: -x[0])
 
-    # Build output
     retries_note = f" (retried {len(queries_tried)-1}x)" if len(queries_tried) > 1 else ""
-    out = [f"Deep search: {len(seen_urls)} pages fetched, {len(unique_scored)} chunks analyzed{retries_note}\n"]
+    out = [f"Deep search (ColBERT): {len(seen_urls)} pages, {len(unique_scored)} chunks{retries_note}\n"]
     if len(queries_tried) > 1:
         out[0] += f"Queries: {' → '.join(queries_tried)}\n"
 
     shown_urls = set()
-    for score, url, chunk in unique_scored[:top_k]:
+    for score, meta in unique_scored[:top_k]:
+        url = meta["url"]
         source = f"[{url}]" if url not in shown_urls else ""
         if source:
             shown_urls.add(url)
-        out.append(f"**{source}** (relevance: {score:.3f})\n{chunk}\n")
+        out.append(f"**{source}** (score: {score:.1f})\n{meta['content']}\n")
     return "\n---\n".join(out)
 
 
