@@ -8,7 +8,7 @@ from mcp.server.fastmcp import FastMCP
 DB_PATH = Path(os.environ.get("CACHE_DB_PATH", os.path.expanduser("~/.openclaw/semantic-cache.db")))
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 EMBED_MODEL = os.environ.get("EMBED_MODEL", "nomic-embed-text")
-SIMILARITY_THRESHOLD = float(os.environ.get("CACHE_THRESHOLD", "0.50"))
+SIMILARITY_THRESHOLD = float(os.environ.get("CACHE_THRESHOLD", "0.56"))
 TTL_HOURS = int(os.environ.get("CACHE_TTL_HOURS", "72"))
 MAX_ENTRIES = int(os.environ.get("CACHE_MAX_ENTRIES", "1000"))
 
