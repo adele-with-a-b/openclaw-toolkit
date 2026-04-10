@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Deep search MCP server — fetches multiple pages, embeds with nomic-embed-text, returns top relevant chunks."""
+"""Deep search MCP server with self-correcting retrieval loop."""
 
-import os, struct, asyncio, requests
+import os, requests
 from concurrent.futures import ThreadPoolExecutor
 from mcp.server.fastmcp import FastMCP
 
@@ -10,6 +10,9 @@ OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 EMBED_MODEL = os.environ.get("EMBED_MODEL", "nomic-embed-text")
 CHUNK_SIZE = int(os.environ.get("CHUNK_SIZE", "600"))
 CHUNK_OVERLAP = int(os.environ.get("CHUNK_OVERLAP", "100"))
+MIN_RELEVANCE = float(os.environ.get("MIN_RELEVANCE", "0.45"))
+MIN_GOOD_CHUNKS = int(os.environ.get("MIN_GOOD_CHUNKS", "3"))
+MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "2"))
 
 mcp = FastMCP("deep-search")
 _pool = ThreadPoolExecutor(max_workers=10)
@@ -63,13 +66,54 @@ def _cosine(a, b):
     return dot / (na * nb) if na and nb else 0.0
 
 
+def _search_and_rank(query, num_sites, exclude_urls=None):
+    """Single pass: search, fetch, chunk, embed, rank. Returns scored chunks."""
+    exclude_urls = exclude_urls or set()
+    r = requests.get(f"{SEARXNG_URL}/search", params={"q": query, "format": "json", "engines": "google,bing,duckduckgo"}, timeout=15)
+    r.raise_for_status()
+    urls = [res["url"] for res in r.json().get("results", []) if res["url"] not in exclude_urls][:num_sites]
+    if not urls:
+        return [], set()
+
+    results = list(_pool.map(_fetch_page, urls))
+    pages = [(url, text) for url, text in results if len(text) > 100]
+    fetched_urls = {url for url, _ in pages}
+    if not pages:
+        return [], fetched_urls
+
+    all_chunks = []
+    for url, text in pages:
+        for chunk in _chunk(text):
+            all_chunks.append((url, chunk))
+    if not all_chunks:
+        return [], fetched_urls
+
+    texts = [query] + [c[1] for c in all_chunks]
+    embeddings = _embed(texts)
+    q_emb = embeddings[0]
+
+    scored = []
+    for i, (url, chunk) in enumerate(all_chunks):
+        score = _cosine(q_emb, embeddings[i + 1])
+        scored.append((score, url, chunk))
+    scored.sort(key=lambda x: -x[0])
+    return scored, fetched_urls
+
+
+def _reformulate_query(original_query, attempt):
+    """Simple query reformulation: add specificity cues."""
+    suffixes = [
+        "detailed settings configuration guide",
+        "specific values recommendations best practices",
+    ]
+    return f"{original_query} {suffixes[min(attempt, len(suffixes) - 1)]}"
+
+
 @mcp.tool()
 def deep_search(query: str, num_sites: int = 8, top_k: int = 15) -> str:
-    """Search the web, fetch top pages, and return only the most relevant content chunks.
-
-    Use this for research questions that need information from multiple web sources.
-    Much more thorough than a simple web search — reads full page content and finds
-    the most relevant passages using semantic matching.
+    """Search the web, fetch top pages, and return the most relevant content chunks.
+    Uses a self-correcting loop: if initial results are low-relevance, reformulates
+    the query and searches again with different terms.
 
     Args:
         query: The search query
@@ -79,47 +123,48 @@ def deep_search(query: str, num_sites: int = 8, top_k: int = 15) -> str:
     num_sites = min(num_sites, 15)
     top_k = min(top_k, 30)
 
-    # Search
-    r = requests.get(f"{SEARXNG_URL}/search", params={"q": query, "format": "json", "engines": "google,bing,duckduckgo"}, timeout=15)
-    r.raise_for_status()
-    urls = [res["url"] for res in r.json().get("results", [])[:num_sites]]
-    if not urls:
+    all_scored = []
+    seen_urls = set()
+    queries_tried = [query]
+
+    for attempt in range(MAX_RETRIES + 1):
+        q = query if attempt == 0 else _reformulate_query(query, attempt - 1)
+        if attempt > 0:
+            queries_tried.append(q)
+
+        scored, fetched_urls = _search_and_rank(q, num_sites, exclude_urls=seen_urls)
+        seen_urls |= fetched_urls
+        all_scored.extend(scored)
+
+        # Check if we have enough good chunks
+        good_chunks = [s for s in all_scored if s[0] >= MIN_RELEVANCE]
+        if len(good_chunks) >= MIN_GOOD_CHUNKS:
+            break
+
+    if not all_scored:
         return "No search results found."
 
-    # Fetch pages in parallel
-    results = list(_pool.map(_fetch_page, urls))
-    pages = [(url, text) for url, text in results if len(text) > 100]
-    if not pages:
-        return "Could not fetch any pages from search results."
+    # Deduplicate by content (same chunk from different passes)
+    seen_content = set()
+    unique_scored = []
+    for score, url, chunk in all_scored:
+        key = chunk[:100]
+        if key not in seen_content:
+            seen_content.add(key)
+            unique_scored.append((score, url, chunk))
+    unique_scored.sort(key=lambda x: -x[0])
 
-    # Chunk all pages
-    all_chunks = []
-    for url, text in pages:
-        for chunk in _chunk(text):
-            all_chunks.append((url, chunk))
-    if not all_chunks:
-        return "No usable content found in fetched pages."
+    # Build output
+    retries_note = f" (retried {len(queries_tried)-1}x)" if len(queries_tried) > 1 else ""
+    out = [f"Deep search: {len(seen_urls)} pages fetched, {len(unique_scored)} chunks analyzed{retries_note}\n"]
+    if len(queries_tried) > 1:
+        out[0] += f"Queries: {' → '.join(queries_tried)}\n"
 
-    # Embed query + all chunks in one batch
-    texts = [query] + [c[1] for c in all_chunks]
-    embeddings = _embed(texts)
-    q_emb = embeddings[0]
-    chunk_embs = embeddings[1:]
-
-    # Rank by cosine similarity
-    scored = []
-    for i, (url, chunk) in enumerate(all_chunks):
-        score = _cosine(q_emb, chunk_embs[i])
-        scored.append((score, url, chunk))
-    scored.sort(key=lambda x: -x[0])
-
-    # Return top-K
-    out = [f"Deep search: {len(pages)} pages fetched, {len(all_chunks)} chunks analyzed\n"]
-    seen_urls = set()
-    for score, url, chunk in scored[:top_k]:
-        source = f"[{url}]" if url not in seen_urls else ""
+    shown_urls = set()
+    for score, url, chunk in unique_scored[:top_k]:
+        source = f"[{url}]" if url not in shown_urls else ""
         if source:
-            seen_urls.add(url)
+            shown_urls.add(url)
         out.append(f"**{source}** (relevance: {score:.3f})\n{chunk}\n")
     return "\n---\n".join(out)
 
